@@ -2464,3 +2464,13 @@ fn long_names_thumbnails_and_single_panel() {
     assert_eq!(h.query_all_by_label("F5").count(), 1, "short F key labels");
     shot(&mut h, "tiny");
 }
+
+/// A size of 0 (e.g. a NAS through KDE's kio-fuse) means "unknown", never "full".
+#[test]
+fn unknown_drive_size_is_not_full() {
+    // Every real local drive reports a size; a reported 0 must not become "0 B free".
+    let tmp = tempfile::tempdir().unwrap();
+    if let Some((free, total)) = crate::fsutil::disk_space(tmp.path()) {
+        assert!(total > 0 && free <= total);
+    }
+}

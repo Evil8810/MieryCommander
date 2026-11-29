@@ -273,12 +273,18 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
         return None;
     }
     let frsize = st.f_frsize as u64;
-    Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
+    known_space(st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize)
 }
 
 #[cfg(windows)]
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    crate::winsys::disk_space(path)
+    crate::winsys::disk_space(path).and_then(|(free, total)| known_space(free, total))
+}
+
+/// Some network drives (e.g. KDE's kio-fuse) report a size of 0: that means
+/// "unknown", not "full".
+fn known_space(free: u64, total: u64) -> Option<(u64, u64)> {
+    (total > 0).then_some((free, total))
 }
 
 /// The top folder of the drive/file system `path` is on: "/" or "C:\".
@@ -811,5 +817,12 @@ tmpfs /tmp tmpfs rw 0 0
         assert!(free > 0 && total >= free);
         let places = scan_locations();
         assert!(places.iter().any(|p| p.kind == PlaceKind::Root && p.short_label().starts_with(&system_root().to_string_lossy()[..2])));
+    }
+
+    #[test]
+    fn size_zero_is_unknown() {
+        assert_eq!(known_space(0, 0), None);
+        assert_eq!(known_space(5, 10), Some((5, 10)));
+        assert_eq!(known_space(0, 10), Some((0, 10)), "really full stays full");
     }
 }

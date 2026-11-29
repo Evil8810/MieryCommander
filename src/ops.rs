@@ -504,11 +504,13 @@ impl Worker {
                 let _ = File::options().write(true).open(&out).and_then(|f| f.set_modified(mtime));
             }
             if replaces {
-                fs::rename(&out, target)?;
+                replace_with(&out, target)?;
             }
             Ok(())
         })();
-        if result.is_err() {
+        // A failed copy leaves nothing behind – unless the old file is gone
+        // already and the new copy is the only one left.
+        if result.is_err() && (!replaces || fs::symlink_metadata(target).is_ok()) {
             let _ = fs::remove_file(&out);
         }
         result
@@ -1399,6 +1401,26 @@ impl archive::Sink for ExtractSink<'_> {
     fn cancelled(&self) -> bool {
         self.worker.cancelled()
     }
+}
+
+/// Put the finished copy `part` in place of the existing `target`.
+/// Some network drives (e.g. KDE's kio-fuse, some SMB servers) refuse to
+/// rename onto an existing file. Then the old file is removed first – the new
+/// data is complete at this point – and if even that rename fails, the new
+/// copy stays as `part` (it is not deleted) and the error names it.
+fn replace_with(part: &Path, target: &Path) -> std::io::Result<()> {
+    let Err(first) = fs::rename(part, target) else { return Ok(()) };
+    if fs::symlink_metadata(target).is_err() || fs::metadata(target).is_ok_and(|m| m.is_dir()) {
+        return Err(first);
+    }
+    fs::remove_file(target)?;
+    fs::rename(part, target).map_err(|e| {
+        std::io::Error::other(lf!(
+            "{e} – die neue Kopie liegt als „{}“ daneben",
+            "{e} – the new copy is next to it as “{}”",
+            part.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    })
 }
 
 /// Fill `buf` as far as the file goes (a single `read` may return less).
