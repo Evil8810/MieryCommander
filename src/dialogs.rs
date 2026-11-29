@@ -136,6 +136,8 @@ pub enum Dialog {
     Pattern { select: bool, mask: String },
     Hotlist,
     History,
+    /// Smart copy: all files from folders and subfolders into one folder.
+    SmartCopy { sources: Vec<PathBuf>, target: String, mask: String, is_move: bool },
     /// A new version is available.
     Update { release: crate::update::Release, kind: crate::update::Install, state: UpdateState },
     /// "Open with": pick an application (or type a command).
@@ -527,6 +529,35 @@ impl MieryApp {
                     } else if ok && (r.lost_focus() || !r.has_focus()) {
                         let (m, s) = (mask.clone(), *select);
                         self.active().tab_mut().mark_pattern(&m, s);
+                        outcome = Outcome::Close;
+                    }
+                }
+                Dialog::SmartCopy { sources, target, mask, is_move } => {
+                    ui.heading(if *is_move { l!("Smart verschieben", "Smart move") } else { l!("Smart kopieren", "Smart copy") });
+                    let what = if sources.len() == 1 {
+                        format!("„{}“", sources[0].file_name().unwrap_or_default().to_string_lossy())
+                    } else {
+                        lf!("{} Elemente", "{} items", sources.len())
+                    };
+                    ui.label(lf!(
+                        "Alle Dateien aus {what} – auch aus allen Unterordnern – ohne die Ordner nach:",
+                        "All files from {what} – from every subfolder too – without the folders, to:"
+                    ));
+                    let r = focused_field(ui, target, fresh);
+                    ui.horizontal(|ui| {
+                        ui.label(l!("Nur Dateien wie:", "Only files like:"));
+                        ui.add(egui::TextEdit::singleline(mask).hint_text(l!("leer = alle, z. B. *.jpg;*.png", "empty = all, e.g. *.jpg;*.png")).desired_width(220.0));
+                    });
+                    ui.checkbox(is_move, l!("Verschieben statt kopieren (leer gewordene Unterordner werden entfernt)", "Move instead of copy (subfolders left empty are removed)"));
+                    ui.label(RichText::new(l!("Gleichnamige Dateien bekommen eine Nummer, z. B. „bild (2).jpg“ – es wird nichts überschrieben.", "Files with the same name get a number, e.g. “bild (2).jpg” – nothing is overwritten.")).small().weak());
+                    let verb = if *is_move { l!("Verschieben", "Move") } else { l!("Kopieren", "Copy") };
+                    let (ok, cancel) = ok_cancel(ui, verb);
+                    if cancel {
+                        outcome = Outcome::Close;
+                    } else if ok && (r.lost_focus() || !r.has_focus()) && !target.trim().is_empty() {
+                        let dest = resolve(&base_dir, target);
+                        let kind = JobKind::Flatten { is_move: *is_move, mask: mask.trim().to_string() };
+                        self.start_job(kind, std::mem::take(sources), dest, ctx);
                         outcome = Outcome::Close;
                     }
                 }
@@ -1351,6 +1382,7 @@ fn keys_table() -> Vec<(&'static str, &'static str)> {
     ("Buchstaben tippen", l!("Schnellsuche nach Namen", "Quick search by name")),
     ("Strg+C / Strg+X / Strg+V", l!("Kopieren / Ausschneiden / Einfügen (auch mit Dolphin & Co.)", "Copy / cut / paste (also with Dolphin & co.)")),
     ("Klick auf den Namen", l!("Markierte Datei direkt in der Liste umbenennen (Enter übernimmt, Esc bricht ab)", "Rename the selected file right in the list (Enter accepts, Esc cancels)")),
+    ("Strg+Shift+F5", l!("Smart kopieren: alle Dateien aus Ordnern und Unterordnern ohne die Ordner", "Smart copy: all files from folders and subfolders, without the folders")),
     ("Strg+Bild↓", l!("Datei als Archiv öffnen (auch Office-Dokumente)", "Open a file as archive (office documents too)")),
     ("Shift+Enter", l!("Öffnen mit… (Programm wählen)", "Open with… (choose an application)")),
     ("Alt+Shift+Enter", l!("Größe aller Ordner berechnen", "Calculate the size of all folders")),

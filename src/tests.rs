@@ -2474,3 +2474,143 @@ fn unknown_drive_size_is_not_full() {
         assert!(total > 0 && free <= total);
     }
 }
+
+/// Copying onto a real network share twice (overwrite), file and folder.
+/// Run with MIERY_NAS_DIR=<empty test folder on the share> cargo test nas_
+#[test]
+fn nas_copy_twice_overwrites() {
+    use egui_kittest::kittest::Queryable;
+    let Ok(nas) = std::env::var("MIERY_NAS_DIR") else { return };
+    let nas = std::path::PathBuf::from(nas);
+    let l = tempfile::tempdir().unwrap();
+    fs::write(l.path().join("eins.txt"), "erste Version").unwrap();
+    fs::create_dir_all(l.path().join("ordner/sub")).unwrap();
+    fs::write(l.path().join("ordner/a.txt"), "A1").unwrap();
+    fs::write(l.path().join("ordner/sub/b.txt"), "B1").unwrap();
+    let mut h = harness();
+    setup(&mut h, l.path(), &nas);
+    let copy = |h: &mut Harness<'_, MieryApp>, names: &[&str], answer: Option<&str>, step: &str| {
+        h.state_mut().left.tab_mut().marked.clear();
+        for n in names {
+            select(h, n);
+            panel_key(h, Key::Insert, Modifiers::NONE);
+        }
+        panel_key(h, Key::F5, Modifiers::NONE);
+        dialog_input(h, None);
+        let start = Instant::now();
+        while h.state().job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{step}: job did not finish");
+            let asked = h.state().job.as_ref().is_some_and(|j| j.progress.lock().unwrap().question.is_some());
+            if asked {
+                let a = answer.unwrap_or_else(|| panic!("{step}: unexpected overwrite question"));
+                eprintln!("{step}: question asked → {a}");
+                // (the question window appears with the next frames)
+                while h.query_by_label(a).is_none() {
+                    h.step();
+                }
+                h.get_by_label(a).click();
+                steps(h, 1);
+            }
+            if h.state().job.as_ref().is_some_and(|j| j.progress.lock().unwrap().space_question.is_some()) {
+                panic!("{step}: space question on the share");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            h.step();
+        }
+        steps(h, 2);
+        assert_no_job_errors(h, step);
+    };
+    copy(&mut h, &["eins.txt", "ordner"], None, "first copy");
+    assert_eq!(fs::read_to_string(nas.join("eins.txt")).unwrap(), "erste Version");
+    fs::write(l.path().join("eins.txt"), "zweite Version").unwrap();
+    fs::write(l.path().join("ordner/sub/b.txt"), "B2").unwrap();
+    panel_key(&mut h, Key::R, Modifiers::COMMAND);
+    copy(&mut h, &["eins.txt"], Some("Überschreiben"), "overwrite one file");
+    assert_eq!(fs::read_to_string(nas.join("eins.txt")).unwrap(), "zweite Version");
+    copy(&mut h, &["ordner"], Some("Überschreiben"), "folder again, answer Überschreiben");
+    assert_eq!(fs::read_to_string(nas.join("ordner/sub/b.txt")).unwrap(), "B2");
+    fs::write(l.path().join("ordner/a.txt"), "A3").unwrap();
+    copy(&mut h, &["ordner"], Some("Alle"), "folder again, answer Alle");
+    assert_eq!(fs::read_to_string(nas.join("ordner/a.txt")).unwrap(), "A3");
+    let leftovers: Vec<_> = walk(&nas).into_iter().filter(|p| p.to_string_lossy().contains("miery-part")).collect();
+    assert!(leftovers.is_empty(), "part files left: {leftovers:?}");
+}
+
+#[cfg(test)]
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Smart copy: all files of a folder tree into one folder, same names numbered,
+/// nothing overwritten; smart move removes only subfolders that became empty.
+#[test]
+fn smart_copy_flattens_folder_tree() {
+    let (l, r) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fotos = l.path().join("Fotos");
+    for (p, c) in [
+        ("2023/Urlaub/bild.jpg", "u"),
+        ("2023/Geburtstag/bild.jpg", "g"),
+        ("2024/strand.JPG", "s"),
+        ("2024/notiz.txt", "n"),
+        ("titel.jpg", "t"),
+    ] {
+        let f = fotos.join(p);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, c).unwrap();
+    }
+    fs::write(r.path().join("titel.jpg"), "schon da").unwrap();
+    let mut h = harness();
+    setup(&mut h, l.path(), r.path());
+    let names = |d: &Path| {
+        let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+
+    // Copy, only pictures.
+    select(&mut h, "Fotos");
+    panel_key(&mut h, Key::F5, Modifiers::COMMAND | Modifiers::SHIFT);
+    match &mut h.state_mut().dialog {
+        Some(Dialog::SmartCopy { target, mask, is_move: false, .. }) => {
+            assert_eq!(target, &r.path().to_string_lossy());
+            *mask = "*.jpg".into();
+        }
+        _ => panic!("Ctrl+Shift+F5 should open smart copy"),
+    }
+    dialog_input(&mut h, None);
+    wait_for_job(&mut h);
+    assert_no_job_errors(&h, "smart copy");
+    assert_eq!(names(r.path()), ["bild (2).jpg", "bild.jpg", "strand.JPG", "titel (2).jpg", "titel.jpg"]);
+    assert_eq!(fs::read_to_string(r.path().join("titel.jpg")).unwrap(), "schon da", "nothing is overwritten");
+    let both: Vec<String> = ["bild.jpg", "bild (2).jpg"].iter().map(|n| fs::read_to_string(r.path().join(n)).unwrap()).collect();
+    assert!(both.contains(&"u".to_string()) && both.contains(&"g".to_string()), "both pictures arrived: {both:?}");
+    assert!(fotos.join("2023/Urlaub/bild.jpg").exists(), "copy keeps the sources");
+
+    // Move everything into a new folder: emptied subfolders go, the rest stays.
+    let ziel = r.path().join("alle");
+    select(&mut h, "Fotos");
+    panel_key(&mut h, Key::F5, Modifiers::COMMAND | Modifiers::SHIFT);
+    match &mut h.state_mut().dialog {
+        Some(Dialog::SmartCopy { target, mask, is_move, .. }) => {
+            *target = ziel.to_string_lossy().into_owned();
+            *mask = "*.jpg".into();
+            *is_move = true;
+        }
+        _ => panic!("smart copy dialog not open"),
+    }
+    dialog_input(&mut h, None);
+    wait_for_job(&mut h);
+    assert_no_job_errors(&h, "smart move");
+    assert_eq!(names(&ziel), ["bild (2).jpg", "bild.jpg", "strand.JPG", "titel.jpg"]);
+    assert!(!fotos.join("2023").exists(), "subfolders left empty are removed");
+    assert_eq!(fs::read_to_string(fotos.join("2024/notiz.txt")).unwrap(), "n", "files not matching the mask stay");
+    assert!(fotos.is_dir(), "the folder itself stays");
+}

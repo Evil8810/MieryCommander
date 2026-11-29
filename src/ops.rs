@@ -33,6 +33,10 @@ pub enum JobKind {
     Unpack { smart: bool },
     /// Synchronize directories: run the planned copy/delete operations.
     Sync { ops: Vec<crate::sync::Op>, to_trash: bool },
+    /// Smart copy: all files from `sources` (with every subfolder) straight
+    /// into `dest`, without the folder structure. Only names matching `mask`
+    /// ("" = all). Same names get a number, nothing is overwritten.
+    Flatten { is_move: bool, mask: String },
     /// Add local `sources` to `archive`, into its folder `inner` ("" or "dir/").
     ArchiveAdd { archive: PathBuf, inner: String, delete_source: bool },
     /// Delete `sources` (paths inside the archive) from `archive`.
@@ -58,6 +62,8 @@ impl JobKind {
             JobKind::ArchiveAdd { delete_source: false, .. } => l!("In Archiv kopieren", "Copy into archive"),
             JobKind::ArchiveAdd { delete_source: true, .. } => l!("In Archiv verschieben", "Move into archive"),
             JobKind::ArchiveDelete { .. } => l!("Aus Archiv löschen", "Delete from archive"),
+            JobKind::Flatten { is_move: false, .. } => l!("Smart kopieren", "Smart copy"),
+            JobKind::Flatten { is_move: true, .. } => l!("Smart verschieben", "Smart move"),
             JobKind::RemoteCopy { delete_source: false, .. } => l!("Server → Server kopieren", "Copy server → server"),
             JobKind::RemoteCopy { delete_source: true, .. } => l!("Server → Server verschieben", "Move server → server"),
         }
@@ -370,6 +376,7 @@ impl Worker {
             },
             JobKind::ArchiveAdd { archive, inner, delete_source } => self.archive_add(archive, inner, sources, *delete_source),
             JobKind::ArchiveDelete { archive } => self.archive_delete(archive, sources),
+            JobKind::Flatten { is_move, mask } => self.flatten(sources, dest, *is_move, mask),
             JobKind::RemoteCopy { from, to, dirs, delete_source } => match (remote::get(*from), remote::get(*to)) {
                 (Some(a), Some(b)) => self.remote_copy(a.as_ref(), b.as_ref(), sources, dirs, &dest.to_string_lossy(), *delete_source),
                 _ => self.err(l!("Verbindung zum Server ist getrennt", "The connection to the server is closed").into()),
@@ -725,6 +732,118 @@ impl Worker {
             let _ = fs::remove_file(&dest);
         } else {
             self.progress.lock().unwrap().files_done = files;
+        }
+    }
+
+    /// Smart copy/move: every file below the sources into one folder.
+    fn flatten(&mut self, sources: &[PathBuf], dest: &Path, is_move: bool, mask: &str) {
+        let re = if mask.trim().is_empty() { None } else { crate::fsutil::wildcard_regex(mask) };
+        let wanted = |p: &Path| re.as_ref().is_none_or(|r| r.is_match(&p.file_name().unwrap_or_default().to_string_lossy()));
+        // (file, the source folder it came from)
+        let mut files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        for src in sources {
+            let Ok(meta) = fs::symlink_metadata(src) else {
+                self.err(lf!("{}: nicht lesbar", "{}: not readable", src.to_string_lossy()));
+                continue;
+            };
+            if !meta.is_dir() {
+                if meta.is_file() && wanted(src) {
+                    files.push((src.clone(), None));
+                }
+                continue;
+            }
+            let mut stack = vec![src.clone()];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&d) else {
+                    self.err(lf!("{}: nicht lesbar", "{}: not readable", d.to_string_lossy()));
+                    continue;
+                };
+                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries.into_iter().rev() {
+                    let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                    if m.is_dir() {
+                        stack.push(p); // (symlinked folders are not followed)
+                    } else if m.is_file() && wanted(&p) {
+                        files.push((p, Some(src.clone())));
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let bytes: u64 = files.iter().filter_map(|(p, _)| fs::metadata(p).ok()).map(|m| m.len()).sum();
+        self.set_totals(files.len() as u64, bytes);
+        if files.is_empty() {
+            return;
+        }
+        let only_sources: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        if !self.enough_space(dest, &only_sources, bytes, is_move) {
+            return;
+        }
+        if let Err(e) = fs::create_dir_all(dest) {
+            return self.err(format!("{}: {e}", dest.to_string_lossy()));
+        }
+        // Folders files were moved out of: removed afterwards when they are empty.
+        let mut emptied: std::collections::BTreeSet<PathBuf> = Default::default();
+        for (src, top) in &files {
+            if self.cancelled() {
+                break;
+            }
+            let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+            if src.parent() == Some(dest) {
+                self.add_bytes(size); // already right there
+                self.file_done();
+                continue;
+            }
+            let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let mut target = dest.join(&name);
+            if fs::symlink_metadata(&target).is_ok() {
+                target = crate::fsutil::unique_name(dest, &name); // never overwrite
+            }
+            self.set_current(src);
+            if is_move {
+                if fs::rename(src, &target).is_ok() {
+                    self.add_bytes(size);
+                } else {
+                    // Other drive: copy, then delete the source only if that worked.
+                    let Ok(meta) = fs::metadata(src) else {
+                        self.err(lf!("{}: nicht lesbar", "{}: not readable", src.to_string_lossy()));
+                        self.file_done();
+                        continue;
+                    };
+                    match self.copy_file(src, &target, &meta) {
+                        Ok(()) if !self.cancelled() => {
+                            if let Err(e) = fs::remove_file(src) {
+                                self.err(format!("{}: {e}", src.to_string_lossy()));
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.err(format!("{}: {e}", src.to_string_lossy()));
+                            self.file_done();
+                            continue;
+                        }
+                    }
+                }
+                if let Some(top) = top {
+                    let mut d = src.parent();
+                    while let Some(dir) = d.filter(|d| d.starts_with(top) && *d != top.as_path()) {
+                        emptied.insert(dir.to_path_buf());
+                        d = dir.parent();
+                    }
+                }
+            } else if let Ok(meta) = fs::metadata(src) {
+                if let Err(e) = self.copy_file(src, &target, &meta) {
+                    self.err(format!("{}: {e}", src.to_string_lossy()));
+                }
+            }
+            self.file_done();
+        }
+        // Deepest first; a folder with anything left in it stays.
+        let mut dirs: Vec<PathBuf> = emptied.into_iter().collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs {
+            let _ = fs::remove_dir(&d);
         }
     }
 

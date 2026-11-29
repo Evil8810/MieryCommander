@@ -91,6 +91,8 @@ pub enum Cmd {
     OpenWith,
     /// Ctrl+PgDn: open the file under the cursor as an archive (also documents).
     OpenAsArchive,
+    /// Copy all files out of folders and their subfolders, without the folders.
+    SmartCopy,
     CheckUpdates,
     /// Window with the operations log.
     ShowLog,
@@ -727,6 +729,18 @@ impl MieryApp {
             Cmd::DeselectPattern => self.open_dialog(Dialog::Pattern { select: false, mask: "*.*".into() }),
             Cmd::CompareDirs => self.compare_dirs(),
             Cmd::Settings => self.open_dialog(Dialog::Settings),
+            Cmd::SmartCopy => {
+                let sources: Vec<PathBuf> = self.active_ref().tab().selection().into_iter().filter(|e| !e.is_parent).map(|e| e.path).collect();
+                if !local || sources.is_empty() {
+                    self.notify(l!("Smart kopieren geht mit Ordnern in lokalen Ordnern (auch Netzlaufwerken)", "Smart copy works with folders in local folders (network drives too)"), true);
+                    return;
+                }
+                let target = match self.other_ref().tab().loc.dir() {
+                    Some(d) => d.to_path_buf(),
+                    None => self.active_dir(),
+                };
+                self.open_dialog(Dialog::SmartCopy { sources, target: target.to_string_lossy().into_owned(), mask: String::new(), is_move: false });
+            }
             Cmd::OpenAsArchive => {
                 if let Some(e) = self.active_ref().tab().current().cloned()
                     && !e.is_dir
@@ -1455,6 +1469,7 @@ impl MieryApp {
                 (Key::F5, false, false, false) => Some(Cmd::Copy),
                 (Key::F5, false, true, false) => Some(Cmd::CopySameDir),
                 (Key::F5, false, false, true) => Some(Cmd::Pack),
+                (Key::F5, true, true, false) => Some(Cmd::SmartCopy),
                 (Key::F6, false, false, false) => Some(Cmd::Move),
                 (Key::F6, false, true, false) => Some(Cmd::Rename),
                 (Key::F7, false, false, false) => Some(Cmd::Mkdir),
@@ -1597,6 +1612,7 @@ impl MieryApp {
                 ui.separator();
                 item(ui, l!("Kopieren nach…", "Copy to…"), "F5", Cmd::Copy);
                 item(ui, l!("Verschieben nach…", "Move to…"), "F6", Cmd::Move);
+                item(ui, l!("Smart kopieren (nur Dateien, ohne Ordner)…", "Smart copy (files only, no folders)…"), "Strg+Shift+F5", Cmd::SmartCopy);
                 item(ui, l!("Umbenennen", "Rename"), "Shift+F6", Cmd::Rename);
                 item(ui, l!("Mehrfach-Umbenennen", "Multi-rename"), "Strg+M", Cmd::MultiRename);
                 item(ui, l!("Löschen (Papierkorb)", "Delete (trash)"), "F8", Cmd::Delete);

@@ -1625,6 +1625,9 @@ fn entry_menu(ui: &mut egui::Ui, e: &Entry, loc: &Location, marked: usize) -> Op
         menu_item(ui, l!("Kopieren nach…", "Copy to…"), "F5", Cmd::Copy, &mut out);
         if !in_archive {
             menu_item(ui, l!("Verschieben nach…", "Move to…"), "F6", Cmd::Move, &mut out);
+            if local && e.is_dir {
+                menu_item(ui, l!("Dateien herauskopieren (ohne Ordner)…", "Copy files out (without folders)…"), "Strg+Shift+F5", Cmd::SmartCopy, &mut out);
+            }
             menu_item(ui, l!("Umbenennen", "Rename"), "Shift+F6", Cmd::Rename, &mut out);
             if local {
                 menu_item(ui, l!("In den Papierkorb", "Move to trash"), "F8", Cmd::Delete, &mut out);
